@@ -1,15 +1,42 @@
 import express from "express";
 import cors from "cors";
 import capsules from "./routes/capsules.js";
+import analytics from "./routes/analytics.js";
+import ai from "./routes/ai.js";
+import { getProviderStatus } from "./services/aiProviders.js";
 
 const app = express();
-app.use(cors({ origin: "http://localhost:5173" }));
-app.use(express.json({ limit: "100kb" }));
-app.get("/", (req, res) => res.json({ message: "Time Bridge backend is running" }));
+const PORT = Number(process.env.PORT) || 5000;
+const extraOrigins = (process.env.CORS_ORIGIN || "")
+  .split(",")
+  .map(s => s.trim())
+  .filter(Boolean);
+const allowedOrigins = new Set(["http://localhost:5173", "http://127.0.0.1:5173", ...extraOrigins]);
+
+app.use(
+  cors({
+    origin(origin, cb) {
+      if (!origin || allowedOrigins.has(origin)) return cb(null, true);
+      return cb(new Error("Blocked by CORS"));
+    }
+  })
+);
+app.use(express.json({ limit: "256kb" }));
+
+app.get("/", (req, res) => res.json({ message: "Time Bridge backend is running", ai: getProviderStatus() }));
+app.get("/api/health", (req, res) => res.json({ ok: true, ai: getProviderStatus() }));
 app.use("/api/capsules", capsules);
-app.use((err, req, res, next) => {
+app.use("/api/analytics", analytics);
+app.use("/api/ai", ai);
+
+app.use((err, req, res, _next) => {
   console.error(err);
   const status = err.status || 500;
   res.status(status).json({ error: status < 500 ? err.message : "Internal server error" });
 });
-app.listen(5000, () => console.log("Backend running at http://localhost:5000"));
+
+app.listen(PORT, "127.0.0.1", () => {
+  const status = getProviderStatus();
+  console.log(`Time Bridge backend running at http://localhost:${PORT}`);
+  console.log(`AI reasoning: ${status.activeReasoning} | Voice: ${status.activeVoice}`);
+});

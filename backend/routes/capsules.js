@@ -1,68 +1,120 @@
 import { Router } from "express";
-import { readFile, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
+import * as db from "../db.js";
 
 const router = Router();
-const file = new URL("../data/capsules.json", import.meta.url);
-
-// One operation at a time, so writes don't overwrite each other.
-let queue = Promise.resolve();
-function withData(operation) {
-  const result = queue.then(async () => operation(JSON.parse(await readFile(file, "utf8"))));
-  queue = result.catch(() => {});
-  return result;
-}
-const save = data => writeFile(file, JSON.stringify(data, null, 2));
+const VALID_CATEGORIES = ["Technology", "Personal", "Career", "Society", "Other"];
+const VALID_STATUSES = ["achieved", "partial", "missed"];
 const text = v => typeof v === "string" && v.trim() !== "";
+const validDate = v => typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v) && !Number.isNaN(Date.parse(v));
 const missing = res => res.status(404).json({ error: "Capsule not found" });
 
-router.get("/", async (req, res) => res.json(await withData(d => d)));
+router.get("/", (req, res) => res.json(db.all()));
 
-router.get("/:id", async (req, res) => {
-  const found = await withData(d => d.find(i => i.id === req.params.id));
+router.get("/:id", (req, res) => {
+  const found = db.get(req.params.id);
   return found ? res.json(found) : missing(res);
 });
 
-router.post("/", async (req, res) => {
-  const { title, category = "Other", statement, assumptions = "", confidence = 70, targetDate } = req.body ?? {};
-  if (!text(title) || !text(statement) || !/^\d{4}-\d{2}-\d{2}$/.test(targetDate) || Number.isNaN(Date.parse(targetDate)))
-    return res.status(400).json({ error: "Valid title, statement and targetDate are required" });
-  if (typeof confidence !== "number" || !(confidence >= 0 && confidence <= 100))
-    return res.status(400).json({ error: "Confidence must be a number from 0 to 100" });
-  if (typeof category !== "string" || typeof assumptions !== "string")
-    return res.status(400).json({ error: "Category and assumptions must be text" });
+export function createCapsule(body, source = "manual") {
+  const {
+    title,
+    category = "Other",
+    statement,
+    assumptions = "",
+    confidence = 70,
+    targetDate
+  } = body ?? {};
+
+  if (!text(title) || !text(statement) || !validDate(targetDate)) {
+    return { error: "Valid title, statement and targetDate (YYYY-MM-DD) are required" };
+  }
+
+  const conf = Number(confidence);
+  if (!Number.isFinite(conf) || conf < 0 || conf > 100) {
+    return { error: "Confidence must be a number from 0 to 100" };
+  }
+
+  if (typeof assumptions !== "string") {
+    return { error: "Assumptions must be text" };
+  }
+
+  const safeCategory = VALID_CATEGORIES.includes(category) ? category : "Other";
 
   const capsule = {
-    id: `TB-${randomUUID()}`, title: title.trim(), category, statement: statement.trim(),
-    assumptions, confidence, targetDate, createdAt: new Date().toISOString(),
-    status: "pending", actualOutcome: "", evidence: ""
+    id: `TB-${randomUUID()}`,
+    title: title.trim().slice(0, 120),
+    category: safeCategory,
+    statement: statement.trim().slice(0, 2000),
+    assumptions: assumptions.trim().slice(0, 1500),
+    confidence: Math.round(conf),
+    targetDate,
+    createdAt: new Date().toISOString(),
+    status: "pending",
+    actualOutcome: "",
+    evidence: "",
+    source: source === "voice" ? "voice" : "manual",
+    rescheduledCount: 0,
+    revisions: []
   };
-  await withData(d => save([capsule, ...d]));
-  res.status(201).json(capsule);
+
+  db.put(capsule);
+  return { capsule };
+}
+
+router.post("/", (req, res) => {
+  const { capsule, error } = createCapsule(req.body, "manual");
+  return error ? res.status(400).json({ error }) : res.status(201).json(capsule);
 });
 
-router.patch("/:id", async (req, res) => {
-  const { status, actualOutcome, evidence = "" } = req.body ?? {};
-  if (!["achieved", "partial", "missed"].includes(status) || !text(actualOutcome) || typeof evidence !== "string")
-    return res.status(400).json({ error: "Invalid review" });
-  const updated = await withData(async d => {
-    const item = d.find(i => i.id === req.params.id);
-    if (!item) return null;
-    Object.assign(item, { status, actualOutcome: actualOutcome.trim(), evidence, reviewedAt: new Date().toISOString() });
-    await save(d);
-    return item;
+router.patch("/:id", (req, res) => {
+  const item = db.get(req.params.id);
+  if (!item) return missing(res);
+
+  const { status, actualOutcome, evidence = "", targetDate, reason = "", assumptions } = req.body ?? {};
+
+  // Mode 1: Postpone / reschedule target date (tracks procrastination count!)
+  if (targetDate !== undefined && status === undefined) {
+    if (!validDate(targetDate)) {
+      return res.status(400).json({ error: "Provide a valid targetDate (YYYY-MM-DD)" });
+    }
+    const previousDate = item.targetDate;
+    if (previousDate !== targetDate) {
+      const revisions = Array.isArray(item.revisions) ? item.revisions : [];
+      revisions.push({
+        from: previousDate,
+        to: targetDate,
+        reason: typeof reason === "string" ? reason.trim().slice(0, 500) : "",
+        at: new Date().toISOString()
+      });
+      item.targetDate = targetDate;
+      item.rescheduledCount = (Number(item.rescheduledCount) || 0) + 1;
+      item.revisions = revisions;
+    }
+    if (typeof assumptions === "string" && assumptions.trim()) {
+      item.assumptions = assumptions.trim().slice(0, 1500);
+    }
+    db.put(item);
+    return res.json(item);
+  }
+
+  // Mode 2: Review outcome
+  if (!VALID_STATUSES.includes(status) || !text(actualOutcome) || typeof evidence !== "string") {
+    return res.status(400).json({ error: "Invalid review. Provide status, actualOutcome, and optional evidence." });
+  }
+
+  Object.assign(item, {
+    status,
+    actualOutcome: actualOutcome.trim().slice(0, 2000),
+    evidence: evidence.trim().slice(0, 1000),
+    reviewedAt: new Date().toISOString()
   });
-  return updated ? res.json(updated) : missing(res);
+  db.put(item);
+  return res.json(item);
 });
 
-router.delete("/:id", async (req, res) => {
-  const deleted = await withData(async d => {
-    const rest = d.filter(i => i.id !== req.params.id);
-    if (rest.length === d.length) return false;
-    await save(rest);
-    return true;
-  });
-  return deleted ? res.json({ message: "Capsule deleted" }) : missing(res);
-});
+router.delete("/:id", (req, res) =>
+  db.remove(req.params.id) ? res.json({ message: "Capsule deleted" }) : missing(res)
+);
 
 export default router;
